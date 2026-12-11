@@ -9,7 +9,7 @@ services:
       # host:container. Both sides follow WEB_PORT from .env so the app, the
       # published port, and the healthcheck stay in sync. On Unraid you can
       # instead map a different host port in the Docker template.
-      - "${WEB_PORT:-3000}:${WEB_PORT:-3000}"
+      - "127.0.0.1:${WEB_PORT:-3000}:${WEB_PORT:-3000}"
     volumes:
       # SQLite database + WAL files persist here across restarts/updates.
       - ./data:/app/data

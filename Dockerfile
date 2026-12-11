@@ -1,58 +1,52 @@
 # syntax=docker/dockerfile:1
 
 # ---- builder: install production dependencies ----
-FROM node:22-alpine AS builder
+FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
 # Toolchain for compiling better-sqlite3 if no prebuilt binary matches.
-# (musl x64 prebuilds usually cover Unraid, so this is a safety net.)
-RUN apk add --no-cache python3 make g++
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY . .
 
-# Build the V2 dashboard SPA (web-v2/ — see internal/dashboard-v2-plan.md).
-# Needs vite + the React plugin, which --omit=dev above skipped, so install
-# the full dependency set just for this, then prune straight back down to
-# production-only — the node_modules copied into the runtime stage below
-# must never carry vite/react's dev-only weight.
+# Build the V2 dashboard, then remove development dependencies.
 RUN npm ci && npm run build:v2 && npm prune --omit=dev
 
-# ---- runtime: minimal image ----
-FROM node:22-alpine AS runtime
+# ---- runtime ----
+FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production
-# Default timezone (used for transcript timestamps). Override via the TZ env var,
-# e.g. TZ=Europe/Oslo or TZ=UTC.
 ENV TZ=Europe/Oslo
 WORKDIR /app
 
-# su-exec: drop from root to the unprivileged user after fixing volume ownership.
-# tzdata: makes the TZ env var actually resolve for local-time formatting.
-# font-dejavu: text for the /rank image card (@napi-rs/canvas has no bundled font).
-# postgresql18-client: pg_dump/pg_restore for the Postgres backup/restore path
-# (src/db/backupPostgres.js) — only exercised when DATABASE_URL is set, i.e.
-# never on a self-hosted SQLite deployment, but bundled unconditionally since
-# it's the same one image either way. Pinned to the *newest* supported major
-# (18) rather than matching the postgres:16-alpine service used in CI/local
-# dev on purpose: pg_dump/pg_restore only officially support dumping from a
-# server version <= the client's own version, not the other way around — a
-# v18 client covers any Postgres 18 and older server (16 included, what CI
-# actually runs against); a v16 client would refuse a v18 server.
-RUN apk add --no-cache su-exec tzdata font-dejavu postgresql18-client \
-  && addgroup -S sylo && adduser -S sylo -G sylo \
-  && mkdir -p /app/data && chown sylo:sylo /app/data
+# gosu replaces Alpine's su-exec.
+# PostgreSQL 18 client is retained using the official PostgreSQL repository.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates curl gnupg gosu tzdata fonts-dejavu-core \
+  && install -d /usr/share/keyrings \
+  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    | gpg --dearmor -o /usr/share/keyrings/postgresql.gpg \
+  && echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+    > /etc/apt/sources.list.d/pgdg.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends postgresql-client-18 \
+  && groupadd --system sylo \
+  && useradd --system --gid sylo --home-dir /app --no-create-home sylo \
+  && mkdir -p /app/data \
+  && chown sylo:sylo /app/data \
+  && rm -rf /var/lib/apt/lists/*
 
-# The code stays owned by root: the app user can write only its data directory, so a
-# compromised process cannot rewrite the code it runs.
+# Application code remains root-owned; only data is writable by Sylo.
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/web-v2/dist ./web-v2/dist
 COPY . .
 RUN chmod +x /app/docker-entrypoint.sh
 
-# Starts as root so the entrypoint can chown a root-owned data volume, then
-# execs the app as the 'sylo' user (see docker-entrypoint.sh).
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
